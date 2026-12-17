@@ -1,0 +1,1033 @@
+/*
+ * Copyright (c) 2013 Weasis Team and other contributors.
+ *
+ * This program and the accompanying materials are made available under the terms of the Eclipse
+ * Public License 2.0 which is available at https://www.eclipse.org/legal/epl-2.0, or the Apache
+ * License, Version 2.0 which is available at https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+ */
+package org.weasis.dicom.viewer3d;
+
+import java.awt.Point;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
+import java.awt.geom.Point2D;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import javax.swing.BoundedRangeModel;
+import javax.swing.ButtonGroup;
+import javax.swing.JCheckBoxMenuItem;
+import javax.swing.JMenu;
+import javax.swing.JMenuItem;
+import javax.swing.JRadioButtonMenuItem;
+import org.dcm4che3.img.lut.PresetWindowLevel;
+import org.joml.Quaterniond;
+import org.osgi.framework.BundleContext;
+import org.osgi.service.prefs.Preferences;
+import org.weasis.core.api.gui.layout.MigLayoutModel;
+import org.weasis.core.api.gui.util.ActionState;
+import org.weasis.core.api.gui.util.ActionW;
+import org.weasis.core.api.gui.util.AppProperties;
+import org.weasis.core.api.gui.util.BasicActionState;
+import org.weasis.core.api.gui.util.ComboItemListener;
+import org.weasis.core.api.gui.util.DecFormatter;
+import org.weasis.core.api.gui.util.GuiUtils;
+import org.weasis.core.api.gui.util.KeyBinding;
+import org.weasis.core.api.gui.util.ShortcutManager;
+import org.weasis.core.api.gui.util.SliderChangeListener;
+import org.weasis.core.api.gui.util.ToggleButtonListener;
+import org.weasis.core.api.media.data.MediaSeries;
+import org.weasis.core.api.service.AuditLog;
+import org.weasis.core.api.service.BundlePreferences;
+import org.weasis.core.api.util.ResourceUtil;
+import org.weasis.core.api.util.ResourceUtil.ActionIcon;
+import org.weasis.core.ui.editor.SeriesViewerEvent;
+import org.weasis.core.ui.editor.SeriesViewerEvent.EVENT;
+import org.weasis.core.ui.editor.image.ImageViewerEventManager;
+import org.weasis.core.ui.editor.image.ImageViewerPlugin;
+import org.weasis.core.ui.editor.image.PannerListener;
+import org.weasis.core.ui.editor.image.SynchData;
+import org.weasis.core.ui.editor.image.SynchEvent;
+import org.weasis.core.ui.editor.image.SynchView;
+import org.weasis.core.ui.editor.image.ViewCanvas;
+import org.weasis.core.ui.editor.image.ViewSynchData;
+import org.weasis.core.ui.editor.image.ZoomToolBar;
+import org.weasis.core.ui.model.layer.LayerType;
+import org.weasis.core.ui.model.utils.bean.PanPoint;
+import org.weasis.dicom.codec.DicomImageElement;
+import org.weasis.dicom.codec.display.Modality;
+import org.weasis.dicom.explorer.exp.DicomExportAction;
+import org.weasis.dicom.viewer2d.Messages;
+import org.weasis.dicom.viewer2d.ResetTools;
+import org.weasis.dicom.viewer2d.View2dContainer;
+import org.weasis.dicom.viewer3d.dockable.SegmentationTool;
+import org.weasis.dicom.viewer3d.geometry.ArcballMouseListener;
+import org.weasis.dicom.viewer3d.geometry.Axis;
+import org.weasis.dicom.viewer3d.geometry.Camera;
+import org.weasis.dicom.viewer3d.geometry.CameraView;
+import org.weasis.dicom.viewer3d.geometry.View;
+import org.weasis.dicom.viewer3d.geometry.ViewData;
+import org.weasis.dicom.viewer3d.vr.CrosshairCutMode;
+import org.weasis.dicom.viewer3d.vr.DicomVolTexture;
+import org.weasis.dicom.viewer3d.vr.Preset;
+import org.weasis.dicom.viewer3d.vr.PresetRadioMenu;
+import org.weasis.dicom.viewer3d.vr.RenderingLayer;
+import org.weasis.dicom.viewer3d.vr.RenderingType;
+import org.weasis.dicom.viewer3d.vr.View3d;
+import org.weasis.opencv.op.lut.LutShape;
+
+public class EventManager extends ImageViewerEventManager<DicomImageElement> {
+  private static EventManager instance;
+
+  public static synchronized EventManager getInstance() {
+    if (instance == null) {
+      instance = new EventManager();
+    }
+    return instance;
+  }
+
+  private EventManager() {
+    // Initialize actions with a null value. These are used by mouse or keyevent actions.
+    setAction(new BasicActionState(ActionW.WINLEVEL));
+    setAction(new BasicActionState(ActionW.CONTEXTMENU));
+    setAction(new BasicActionState(ActionW.NO_ACTION));
+
+    setAction(newVolumeQualityAction());
+    setAction(newWindowAction());
+    setAction(newLevelAction());
+    setAction(newRotateAction());
+    setAction(newZoomAction());
+    setAction(newOpacityAction());
+
+    setAction(newVolumeShadingAction());
+    setAction(newVolumeCinematicAction());
+    setAction(newVolumeProjection());
+    setAction(newAxisRotationAction());
+
+    setAction(newLutShapeAction());
+    setAction(newPreset3DAction());
+    setAction(newInverseLutAction());
+    setAction(newSegmentationMode());
+    setAction(newLayoutAction(View2dContainer.DEFAULT_LAYOUT_LIST.toArray(new MigLayoutModel[0])));
+    setAction(newSynchAction(View3DContainer.SYNCH_VOLUME));
+    // Register SYNCH_MODE so the toolbar Synchronize checkbox is actually bound to something.
+    // The 2D EventManager does the same; the 3D class previously omitted it, leaving the
+    // toolbar item inert.
+    setAction(newSynchModeAction());
+    setAction(newRenderingTypeOption());
+
+    setAction(buildPanAction());
+    setAction(newCrosshairCutModeAction());
+    setAction(new BasicActionState(ActionW.RESET));
+
+    final BundleContext context = AppProperties.getBundleContext(this.getClass());
+    Preferences prefs = BundlePreferences.getDefaultPreferences(context);
+    zoomSetting.applyPreferences(prefs);
+    // Default 3D mouse actions
+    mouseActions.setLeft(ActionW.ROTATION.cmd());
+    mouseActions.setMiddle(ActionW.PAN.cmd());
+    mouseActions.setRight(ActionW.CONTEXTMENU.cmd());
+    mouseActions.setWheel(ActionW.ZOOM.cmd());
+    mouseActions.applyPreferences(prefs);
+
+    initializeParameters();
+  }
+
+  private void initializeParameters() {
+    enableActions(false);
+  }
+
+  private static View3d getView3d(InputEvent e) {
+    if (e.getSource() instanceof View3d view3d) {
+      return view3d;
+    }
+    return null;
+  }
+
+  protected PannerListener buildPanAction() {
+    return new PannerListener(ActionW.PAN, null) {
+
+      @Override
+      public void pointChanged(Point2D p) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), getActionW().cmd(), p));
+      }
+
+      @Override
+      public void mousePressed(MouseEvent e) {
+        int buttonMask = getButtonMaskEx();
+        if ((e.getModifiersEx() & buttonMask) != 0) {
+          pickPoint = e.getPoint();
+          View3d view3d = getView3d(e);
+          if (view3d != null) {
+            view3d.getCamera().setAdjusting(true);
+            view3d.getCamera().init(e.getPoint());
+          }
+          // Anchor every synced view's pan reference at the press point. Without this, target
+          // views compute their first DRAGGING delta against a stale Camera.prevMousePos and
+          // jump visibly before the actual drag begins.
+          firePropertyChange(
+              ActionW.SYNCH.cmd(),
+              null,
+              new SynchEvent(
+                  getSelectedViewPane(),
+                  getActionW().cmd(),
+                  new PanPoint(PanPoint.State.DRAGSTART, e.getX(), e.getY())));
+        }
+      }
+
+      @Override
+      public void mouseReleased(MouseEvent e) {
+        if (!e.isConsumed() && isBoundButton(e)) {
+          View3d view3d = getView3d(e);
+          if (view3d != null) {
+            view3d.getCamera().setAdjusting(false);
+            view3d.getCamera().init(e.getPoint());
+            view3d.resetPointerType(ViewCanvas.CENTER_POINTER);
+            view3d.getJComponent().repaint();
+          }
+        }
+      }
+
+      @Override
+      public void mouseDragged(MouseEvent e) {
+        int buttonMask = getButtonMaskEx();
+        if (!e.isConsumed() && (e.getModifiersEx() & buttonMask) != 0) {
+          View3d view3d = getView3d(e);
+          if (view3d != null) {
+            if (pickPoint != null && view3d.getViewModel() != null) {
+              view3d.getCamera().setAdjusting(true);
+              Point pt = e.getPoint();
+              double x = pt.getX();
+              double y = pt.getY();
+              setPoint(new PanPoint(PanPoint.State.DRAGGING, x, y));
+              pickPoint = pt;
+              view3d.addPointerType(ViewCanvas.CENTER_POINTER);
+            }
+          }
+        }
+      }
+    };
+  }
+
+  @Override
+  protected SliderChangeListener newZoomAction() {
+
+    return new SliderChangeListener(
+        ActionW.ZOOM,
+        Camera.SCALE_MIN,
+        Camera.SCALE_MAX,
+        CameraView.INITIAL.zoom(),
+        true,
+        0.3,
+        300) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(),
+                getActionW().cmd(),
+                toModelValue(model.getValue()),
+                model.getValueIsAdjusting()));
+      }
+
+      @Override
+      public String getValueToDisplay() {
+        return DecFormatter.percentTwoDecimal(getRealValue());
+      }
+
+      @Override
+      public void mouseWheelMoved(MouseWheelEvent e) {
+        if (basicState.isActionEnabled() && !e.isConsumed()) {
+          setSliderValue(getSliderValue() - e.getWheelRotation() * e.getScrollAmount());
+        }
+      }
+    };
+  }
+
+  @Override
+  protected SliderChangeListener newRotateAction() {
+    return new ArcballMouseListener() {
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(),
+                getActionW().cmd(),
+                model.getValue(),
+                model.getValueIsAdjusting()));
+      }
+    };
+  }
+
+  protected ComboItemListener<Axis> newAxisRotationAction() {
+    return new ComboItemListener<>(ActionVol.VOL_AXIS, Axis.values()) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        ViewCanvas<DicomImageElement> view = getSelectedViewPane();
+        firePropertyChange(ActionW.SYNCH.cmd(), null, new SynchEvent(view, action.cmd(), object));
+        if (view instanceof View3d view3d) {
+          getAction(ActionW.ROTATION)
+              .ifPresent(
+                  s ->
+                      s.setSliderValue(
+                          view3d.getCamera().getCurrentAxisRotationInDegrees(), false));
+        }
+      }
+    };
+  }
+
+  private SliderChangeListener newVolumeQualityAction() {
+    return new SliderChangeListener(
+        ActionVol.VOL_QUALITY,
+        RenderingLayer.MIN_QUALITY,
+        RenderingLayer.MAX_QUALITY,
+        1024,
+        false) {
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), getActionW().cmd(), model.getValue()));
+      }
+    };
+  }
+
+  @Override
+  protected SliderChangeListener newWindowAction() {
+    return new SliderChangeListener(
+        ActionW.WINDOW, WINDOW_SMALLEST, WINDOW_LARGEST, WINDOW_DEFAULT, true, 1.25) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        updatePreset(
+            getActionW().cmd(), toModelValue(model.getValue()), model.getValueIsAdjusting());
+      }
+    };
+  }
+
+  @Override
+  protected SliderChangeListener newLevelAction() {
+    return new SliderChangeListener(
+        ActionW.LEVEL, LEVEL_SMALLEST, LEVEL_LARGEST, LEVEL_DEFAULT, true, 1.25) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        updatePreset(
+            getActionW().cmd(), toModelValue(model.getValue()), model.getValueIsAdjusting());
+      }
+    };
+  }
+
+  protected void updatePreset(String cmd, Object object, boolean valueIsAdjusting) {
+    String command = cmd;
+    final PresetWindowLevel preset;
+    Optional<ComboItemListener<Object>> presetAction = getAction(ActionW.PRESET);
+    if (ActionW.PRESET.cmd().equals(command)
+        && object instanceof PresetWindowLevel presetWindowLevel) {
+      preset = presetWindowLevel;
+      getAction(ActionW.WINDOW)
+          .ifPresent(a -> a.setSliderValue(a.toSliderValue(preset.getWindow()), false));
+      getAction(ActionW.LEVEL)
+          .ifPresent(a -> a.setSliderValue(a.toSliderValue(preset.getLevel()), false));
+      getAction(ActionW.LUT_SHAPE)
+          .ifPresent(a -> a.setSelectedItemWithoutTriggerAction(preset.getLutShape()));
+    } else {
+      preset = (PresetWindowLevel) (object instanceof PresetWindowLevel ? object : null);
+      presetAction.ifPresent(a -> a.setSelectedItemWithoutTriggerAction(preset));
+    }
+
+    SynchEvent evt = new SynchEvent(getSelectedViewPane(), command, object, valueIsAdjusting);
+    evt.put(ActionW.PRESET.cmd(), preset);
+    firePropertyChange(ActionW.SYNCH.cmd(), null, evt);
+  }
+
+  private ComboItemListener<LutShape> newLutShapeAction() {
+    return new ComboItemListener<>(
+        ActionW.LUT_SHAPE, DicomImageElement.DEFAULT_LUT_FUNCTIONS.toArray(new LutShape[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        updatePreset(action.cmd(), object, false);
+      }
+    };
+  }
+
+  private ComboItemListener<Preset> newPreset3DAction() {
+    return new ComboItemListener<>(
+        ActionVol.VOL_PRESET, Preset.getAllPresets().toArray(new Preset[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        ViewCanvas<DicomImageElement> view = getSelectedViewPane();
+        firePropertyChange(ActionW.SYNCH.cmd(), null, new SynchEvent(view, action.cmd(), object));
+        if (view instanceof View3d view3d) {
+          updateWindowLevelComponentsListener(view3d);
+        }
+      }
+    };
+  }
+
+  private ComboItemListener<SegmentationTool.Type> newSegmentationMode() {
+    return new ComboItemListener<>(ActionVol.SEG_TYPE, SegmentationTool.Type.values()) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(), null, new SynchEvent(getSelectedViewPane(), action.cmd(), object));
+      }
+    };
+  }
+
+  private ComboItemListener<RenderingType> newRenderingTypeOption() {
+
+    return new ComboItemListener<>(
+        ActionVol.RENDERING_TYPE,
+        Arrays.stream(RenderingType.values()).toArray(RenderingType[]::new)) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        ViewCanvas<DicomImageElement> pane = getSelectedViewPane();
+        firePropertyChange(ActionW.SYNCH.cmd(), null, new SynchEvent(pane, action.cmd(), object));
+        // Need to synch the listeners and the components
+        updateComponentsListener(pane);
+      }
+    };
+  }
+
+  private ActionState newOpacityAction() {
+    return new SliderChangeListener(ActionVol.VOL_OPACITY, 0.01, 2.0, 1.0, true, 0.3, 300) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(),
+                getActionW().cmd(),
+                getRealValue(),
+                model.getValueIsAdjusting()));
+      }
+
+      @Override
+      public String getValueToDisplay() {
+        return DecFormatter.percentTwoDecimal(getRealValue());
+      }
+    };
+  }
+
+  private ToggleButtonListener newVolumeShadingAction() {
+    return new ToggleButtonListener(ActionVol.VOL_SHADING, false) {
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  private ToggleButtonListener newVolumeCinematicAction() {
+    return new ToggleButtonListener(ActionVol.VOL_CINEMATIC, false) {
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  private ToggleButtonListener newVolumeProjection() {
+    return new ToggleButtonListener(ActionVol.VOL_PROJECTION, false) {
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  private ComboItemListener<CrosshairCutMode> newCrosshairCutModeAction() {
+    return new ComboItemListener<>(ActionVol.CROSSHAIR_CUT_MODE, CrosshairCutMode.values()) {
+      @Override
+      public void itemStateChanged(Object object) {
+        ViewCanvas<DicomImageElement> view = getSelectedViewPane();
+        firePropertyChange(ActionW.SYNCH.cmd(), null, new SynchEvent(view, action.cmd(), object));
+      }
+    };
+  }
+
+  public MediaSeries<DicomImageElement> getSelectedSeries() {
+    ViewCanvas<DicomImageElement> pane = getSelectedViewPane();
+    if (pane != null) {
+      return pane.getSeries();
+    }
+    return null;
+  }
+
+  @Override
+  public void keyTyped(KeyEvent e) {
+    // Do nothing
+  }
+
+  @Override
+  public void keyPressed(KeyEvent e) {
+    if (ShortcutManager.getInstance().matches(ShortcutManager.ID_VIEWER_ESCAPE, e)) {
+      resetDisplay();
+    } else {
+      triggerDrawingToolKeyEvent(e.getKeyCode(), KeyBinding.modifiersOf(e));
+    }
+  }
+
+  @Override
+  public void keyReleased(KeyEvent e) {
+    // Do nothing
+  }
+
+  @Override
+  public void setSelectedView2dContainer(
+      ImageViewerPlugin<DicomImageElement> selectedView2dContainer) {
+    if (this.selectedView2dContainer != null) {
+      this.selectedView2dContainer.setMouseActions(null);
+    }
+
+    ImageViewerPlugin<DicomImageElement> oldContainer = this.selectedView2dContainer;
+    this.selectedView2dContainer = selectedView2dContainer;
+
+    if (selectedView2dContainer != null) {
+      Optional<ComboItemListener<SynchView>> synchAction = getAction(ActionW.SYNCH);
+      Optional<ComboItemListener<MigLayoutModel>> layoutAction = getAction(ActionW.LAYOUT);
+      if (oldContainer == null
+          || !oldContainer.getClass().equals(selectedView2dContainer.getClass())) {
+        layoutAction.ifPresent(
+            a ->
+                a.setDataListWithoutTriggerAction(
+                    selectedView2dContainer.getLayoutList().toArray(new MigLayoutModel[0])));
+      }
+      if (oldContainer != null) {
+        ViewCanvas<DicomImageElement> pane = oldContainer.getSelectedViewCanvas();
+        if (pane != null) {
+          pane.setFocused(false);
+        }
+      }
+      synchAction.ifPresent(
+          a -> a.setSelectedItemWithoutTriggerAction(selectedView2dContainer.getSynchView()));
+      layoutAction.ifPresent(
+          a ->
+              a.setSelectedItemWithoutTriggerAction(
+                  selectedView2dContainer.getOriginalLayoutModel()));
+      updateComponentsListener(selectedView2dContainer.getSelectedViewCanvas());
+      selectedView2dContainer.setMouseActions(mouseActions);
+      ViewCanvas<DicomImageElement> pane = selectedView2dContainer.getSelectedViewCanvas();
+      if (pane != null) {
+        pane.setFocused(true);
+        fireSeriesViewerListeners(
+            new SeriesViewerEvent(
+                selectedView2dContainer, pane.getSeries(), null, EVENT.SELECT_VIEW));
+      }
+    }
+  }
+
+  @Override
+  public boolean updateComponentsListener(ViewCanvas<DicomImageElement> view2d) {
+    if (view2d == null) {
+      return false;
+    }
+
+    if (selectedView2dContainer == null
+        || view2d != selectedView2dContainer.getSelectedViewCanvas()) {
+      return false;
+    }
+
+    clearAllPropertyChangeListeners();
+
+    if (!(view2d instanceof View3d canvas) || canvas.getVolTexture() == null) {
+      enableActions(false);
+      View3DContainer.UI.updateDynamicTools(view2d.getSeries());
+      return false;
+    }
+
+    if (!enabledAction) {
+      enableActions(true);
+    }
+    View3DContainer.UI.updateDynamicTools(view2d.getSeries());
+
+    RenderingLayer rendering = canvas.getRenderingLayer();
+    updateWindowLevelComponentsListener(canvas);
+
+    getAction(ActionVol.VOL_PRESET)
+        .ifPresent(a -> a.setSelectedItemWithoutTriggerAction(canvas.getVolumePreset()));
+
+    Optional<SliderChangeListener> rotation = getAction(ActionW.ROTATION);
+    rotation.ifPresent(a -> a.setSliderValue(canvas.getCamera().getCurrentAxisRotationInDegrees()));
+
+    getAction(ActionW.ZOOM).ifPresent(a -> a.setRealValue(canvas.getCamera().getZoomFactor()));
+    getAction(ActionW.SPATIAL_UNIT)
+        .ifPresent(
+            a ->
+                a.setSelectedItemWithoutTriggerAction(
+                    canvas.getActionValue(ActionW.SPATIAL_UNIT.cmd())));
+
+    Optional<ComboItemListener<RenderingType>> viewType = getAction(ActionVol.RENDERING_TYPE);
+    viewType.ifPresent(a -> a.setSelectedItemWithoutTriggerAction(rendering.getRenderingType()));
+
+    Optional<ToggleButtonListener> volumeLighting = getAction(ActionVol.VOL_SHADING);
+    Optional<ToggleButtonListener> volumeCinematic = getAction(ActionVol.VOL_CINEMATIC);
+    Optional<SliderChangeListener> volumeQuality = getAction(ActionVol.VOL_QUALITY);
+    Optional<SliderChangeListener> volumeOpacity = getAction(ActionVol.VOL_OPACITY);
+    Optional<ToggleButtonListener> volumeProjection = getAction(ActionVol.VOL_PROJECTION);
+    Optional<ComboItemListener<Axis>> volumeAxis = getAction(ActionVol.VOL_AXIS);
+    Optional<ComboItemListener<CrosshairCutMode>> crosshairCutMode =
+        getAction(ActionVol.CROSSHAIR_CUT_MODE);
+    volumeLighting.ifPresent(a -> a.setSelectedWithoutTriggerAction(rendering.isShading()));
+    volumeCinematic.ifPresent(a -> a.setSelectedWithoutTriggerAction(rendering.isCinematic()));
+    volumeProjection.ifPresent(
+        a -> a.setSelectedWithoutTriggerAction(canvas.getCamera().isOrthographicProjection()));
+    volumeQuality.ifPresent(a -> a.setSliderValue(rendering.getQuality(), false));
+    volumeAxis.ifPresent(
+        a -> a.setSelectedItemWithoutTriggerAction(canvas.getCamera().getRotationAxis()));
+    crosshairCutMode.ifPresent(
+        a -> a.setSelectedItemWithoutTriggerAction(canvas.getCrossHairCutMode()));
+    volumeLighting.ifPresent(a -> a.enableAction(true));
+    volumeQuality.ifPresent(a -> a.enableAction(true));
+    //   volumeOpacity.ifPresent(a -> a.enableAction(true));
+    volumeProjection.ifPresent(a -> a.enableAction(true));
+    volumeAxis.ifPresent(a -> a.enableAction(true));
+    crosshairCutMode.ifPresent(a -> a.enableAction(true));
+
+    volumeOpacity.ifPresent(a -> a.setRealValue(rendering.getOpacity(), false));
+
+    getAction(ActionW.INVERT_LUT)
+        .ifPresent(a -> a.setSelectedWithoutTriggerAction(rendering.isInvertLut()));
+
+    getAction(ActionVol.SEG_TYPE)
+        .ifPresent(a -> a.setSelectedItemWithoutTriggerAction(canvas.getSegType()));
+
+    // register all actions for the selected view and for the other views register according to
+    // synchview.
+    ComboItemListener<SynchView> synchAction = getAction(ActionW.SYNCH).orElse(null);
+    updateAllListeners(
+        selectedView2dContainer,
+        synchAction == null
+            ? View3DContainer.SYNCH_VOLUME
+            : (SynchView) synchAction.getSelectedItem());
+
+    view2d.updateGraphicSelectionListener(selectedView2dContainer);
+    return true;
+  }
+
+  public void applyDefaultWindowLevel(View3d view3d) {
+    if (view3d == null) {
+      return;
+    }
+
+    int windowValue = view3d.getRenderingLayer().getWindowWidth();
+    int levelValue = view3d.getRenderingLayer().getWindowCenter();
+
+    DicomVolTexture volTexture = view3d.getVolTexture();
+    if (volTexture != null) {
+      Optional<SliderChangeListener> windowAction = getAction(ActionW.WINDOW);
+      Optional<SliderChangeListener> levelAction = getAction(ActionW.LEVEL);
+      if (windowAction.isPresent() && levelAction.isPresent()) {
+        double window = Math.max(windowValue, volTexture.getLevelMax() - volTexture.getLevelMin());
+        double minLevel = Math.min(levelValue - windowValue / 2.0, volTexture.getLevelMin());
+        double maxLevel = Math.max(levelValue + windowValue / 2.0, volTexture.getLevelMax());
+
+        windowAction.get().setRealMinMaxValue(1.0, window, windowValue, false);
+        levelAction.get().setRealMinMaxValue(minLevel, maxLevel, levelValue, false);
+      }
+    }
+  }
+
+  private void updateWindowLevelComponentsListener(View3d view3d) {
+
+    DicomVolTexture volTexture = view3d.getVolTexture();
+    if (volTexture != null) {
+      applyDefaultWindowLevel(view3d);
+      boolean pixelPadding = true;
+      LutShape lutShapeItem = view3d.getRenderingLayer().getLutShape();
+      Optional<? extends ComboItemListener<Object>> lutShapeAction = getAction(ActionW.LUT_SHAPE);
+      if (lutShapeAction.isPresent()) {
+        Collection<LutShape> lutShapeList = volTexture.getLutShapeCollection(pixelPadding);
+        lutShapeAction
+            .get()
+            .setDataListWithoutTriggerAction(lutShapeList == null ? null : lutShapeList.toArray());
+        if (lutShapeItem != null) {
+          lutShapeAction.get().setSelectedItemWithoutTriggerAction(lutShapeItem);
+        }
+      }
+    }
+  }
+
+  @Override
+  public String resolvePlaceholders(String template) {
+    return DicomExportAction.resolvePlaceholders(template, this);
+  }
+
+  @Override
+  public void resetDisplay() {
+    reset(ResetTools.ALL);
+  }
+
+  public void reset(ResetTools action) {
+    AuditLog.LOGGER.info("reset action:{}", action.name());
+    if (ResetTools.ALL.equals(action)) {
+      firePropertyChange(
+          ActionW.SYNCH.cmd(),
+          null,
+          new SynchEvent(getSelectedViewPane(), ActionW.RESET.cmd(), true));
+    } else if (ResetTools.ZOOM.equals(action)) {
+      // Pass the value 0.0 (convention: default value according the zoom type) directly to the
+      // property change, otherwise the value is adjusted by the BoundedRangeModel
+      firePropertyChange(
+          ActionW.SYNCH.cmd(),
+          null,
+          new SynchEvent(getSelectedViewPane(), ActionW.ZOOM.cmd(), 0.0));
+    } else if (ResetTools.WL.equals(action)) {
+      if (selectedView2dContainer != null) {
+        if (selectedView2dContainer.getSelectedViewCanvas() instanceof View3d view3d) {
+          PresetWindowLevel defaultPreset =
+              view3d.getVolTexture().getDefaultPreset(view3d.getRenderedPreset());
+          updatePreset(ActionW.PRESET.cmd(), defaultPreset, false);
+        }
+      }
+
+    } else if (ResetTools.PAN.equals(action)) {
+      if (selectedView2dContainer != null) {
+        ViewCanvas viewPane = selectedView2dContainer.getSelectedViewCanvas();
+        if (viewPane != null) {
+          viewPane.resetPan();
+          viewPane.getJComponent().repaint();
+        }
+      }
+    }
+  }
+
+  /**
+   * Broadcast a free-form arcball rotation to all views. The {@link ActionW#ROTATION} slider only
+   * carries a single-axis integer angle, which can't represent the full 3D rotation produced by the
+   * arcball drag — so the arcball ships the resulting quaternion directly via a SynchEvent and
+   * {@link View3d#propertyChange} applies it to non-source cameras.
+   */
+  public void fireRotationSync(View3d source, Quaterniond rotation, boolean valueIsAdjusting) {
+    firePropertyChange(
+        ActionW.SYNCH.cmd(),
+        null,
+        new SynchEvent(source, ActionW.ROTATION.cmd(), rotation, valueIsAdjusting));
+  }
+
+  /**
+   * 3D-specific SYNCH_MODE toggle. Defaults to ON (the 3D viewer is most useful when sync is
+   * already on after opening). Acts as a master switch: toggling it resets every view's per-view
+   * customization (isOriginal=true) so the global state wins, then {@code updateAllListeners}
+   * propagates it to all views. Mirrors the 2D toolbar Synchronize toggle.
+   */
+  @Override
+  protected ToggleButtonListener newSynchModeAction() {
+    return new ToggleButtonListener(ActionW.SYNCH_MODE, true) {
+      @Override
+      public void actionPerformed(boolean selected) {
+        getAction(ActionW.SYNCH)
+            .ifPresent(
+                a -> {
+                  if (a.getSelectedItem() instanceof SynchView sel) {
+                    sel.getSynchData()
+                        .setAutoSyncState(
+                            selected ? SynchData.SyncState.ON : SynchData.SyncState.OFF);
+                    ImageViewerPlugin<DicomImageElement> container = getSelectedView2dContainer();
+                    if (container != null) {
+                      // Wipe per-view customization so the master toggle propagates everywhere.
+                      for (ViewCanvas<DicomImageElement> v : container.getImagePanels()) {
+                        if (v.getActionValue(ActionW.SYNCH_LINK.cmd())
+                            instanceof ViewSynchData sd) {
+                          sd.setOriginal(true);
+                        }
+                      }
+                      updateAllListeners(container, sel);
+                    }
+                  }
+                });
+      }
+    };
+  }
+
+  @Override
+  public void updateAllListeners(
+      ImageViewerPlugin<DicomImageElement> viewerPlugin, SynchView synchView) {
+    clearAllPropertyChangeListeners();
+
+    if (viewerPlugin != null) {
+      ViewCanvas<DicomImageElement> viewPane = viewerPlugin.getSelectedViewCanvas();
+      // if (viewPane == null || viewPane.getSeries() == null) {
+      if (!(viewPane instanceof View3d canvas) || canvas.getVolTexture() == null) {
+        return;
+      }
+      SynchData synch = synchView.getSynchData();
+      // Per-view SynchData inherits the current SYNCH_MODE state, so toggling Synchronize in the
+      // toolbar / popup is reflected on every view's button after the next layout-change refresh.
+      boolean synchModeOn =
+          getAction(ActionW.SYNCH_MODE)
+              .filter(ToggleButtonListener.class::isInstance)
+              .map(a -> ((ToggleButtonListener) a).isSelected())
+              .orElse(true);
+      SynchData.SyncState paneState =
+          synchModeOn ? SynchData.SyncState.ON : SynchData.SyncState.OFF;
+      MediaSeries<DicomImageElement> series = canvas.getVolTexture().getSeries();
+      if (series != null) {
+        // Wrap in ViewSynchData so the toolbar's "Apply to all views" entry and per-view user
+        // overrides keep working — ViewerToolBar gates that menu on instanceof ViewSynchData.
+        // Only original (auto-managed) views inherit the global SYNCH_MODE state; user-customized
+        // views (isOriginal=false) keep their per-view autoSyncState across refreshes.
+        ViewSynchData oldSynch = getOrCreateSynchData(viewPane, synch);
+        if (oldSynch.isOriginal()) {
+          oldSynch.setAutoSyncState(paneState);
+        }
+        viewPane.setActionsInView(ActionW.SYNCH_LINK.cmd(), oldSynch);
+        addPropertyChangeListener(ActionW.SYNCH.cmd(), viewPane);
+
+        final List<ViewCanvas<DicomImageElement>> panes = viewerPlugin.getImagePanels();
+        panes.remove(viewPane);
+        viewPane.setActionsInView(ActionW.SYNCH_CROSSLINE.cmd(), false);
+
+        for (ViewCanvas<DicomImageElement> pane : panes) {
+          if (!synchView.isSynch()) {
+            pane.getGraphicManager().deleteByLayerType(LayerType.CROSSLINES);
+          }
+          ViewSynchData paneSynch = getOrCreateSynchData(pane, synch);
+          if (paneSynch.isOriginal()) {
+            paneSynch.setAutoSyncState(paneState);
+          }
+          pane.setActionsInView(ActionW.SYNCH_LINK.cmd(), paneSynch);
+          // Every view must listen for SYNCH events so a change in any one view is forwarded to
+          // all other views; without this only the selected view received the propagated event
+          // and the others stayed stale.
+          addPropertyChangeListener(ActionW.SYNCH.cmd(), pane);
+          pane.updateSynchState();
+        }
+      }
+
+      viewPane.updateSynchState();
+    }
+  }
+
+  private static ViewSynchData getOrCreateSynchData(
+      ViewCanvas<DicomImageElement> pane, SynchData synch) {
+    // Mirror DicomSynchManager: only keep an existing ViewSynchData if the user has customized it
+    // (isOriginal=false). Auto-managed (original) instances are rebuilt from the global template
+    // so the global SYNCH_MODE state can take effect.
+    if (pane.getActionValue(ActionW.SYNCH_LINK.cmd()) instanceof ViewSynchData existing
+        && !existing.isOriginal()
+        && existing.getMode().equals(synch.getMode())) {
+      return existing;
+    }
+    return new ViewSynchData(synch.getMode(), synch.getActions(), synch.isSynchActivated());
+  }
+
+  public JMenu getResetMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      ButtonGroup group = new ButtonGroup();
+      menu = new JMenu(ActionW.RESET.getTitle());
+      menu.setIcon(ResourceUtil.getIcon(ActionIcon.RESET));
+      GuiUtils.applySelectedIconEffect(menu);
+      menu.setEnabled(getSelectedSeries() != null);
+
+      if (menu.isEnabled()) {
+        for (final ResetTools action : ResetTools.values()) {
+          final JMenuItem item = new JMenuItem(action.toString());
+          if (ResetTools.ALL.equals(action)) {
+            item.setAccelerator(
+                ShortcutManager.getInstance().getKeyStroke(ShortcutManager.ID_VIEWER_ESCAPE));
+          }
+          item.addActionListener(e -> reset(action));
+          menu.add(item);
+          group.add(item);
+        }
+      }
+    }
+    return menu;
+  }
+
+  public JMenu getLutShapeMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<? extends ComboItemListener<?>> lutShapeAction = getAction(ActionW.LUT_SHAPE);
+      if (lutShapeAction.isPresent()) {
+        menu = lutShapeAction.get().createUnregisteredRadioMenu(ActionW.LUT_SHAPE.getTitle());
+      }
+    }
+    return menu;
+  }
+
+  public JMenu getZoomMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<SliderChangeListener> zoomAction = getAction(ActionW.ZOOM);
+      if (zoomAction.isPresent()) {
+        menu = new JMenu(ActionW.ZOOM.getTitle());
+        menu.setIcon(ActionW.ZOOM.getIcon());
+        GuiUtils.applySelectedIconEffect(menu);
+        menu.setEnabled(zoomAction.get().isActionEnabled());
+
+        if (zoomAction.get().isActionEnabled()) {
+          for (JMenuItem jMenuItem : ZoomToolBar.getZoomListMenuItems(this)) {
+            menu.add(jMenuItem);
+          }
+        }
+      }
+    }
+    return menu;
+  }
+
+  public JMenu getOrientationMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<SliderChangeListener> rotateAction = getAction(ActionW.ROTATION);
+      if (rotateAction.isPresent()) {
+        menu = new JMenu(Messages.getString("View2dContainer.orientation"));
+        menu.setIcon(ActionW.ROTATION.getIcon());
+        GuiUtils.applySelectedIconEffect(menu);
+        ViewCanvas<DicomImageElement> view = getSelectedViewPane();
+        menu.setEnabled(view instanceof View3d);
+
+        if (view instanceof View3d view3d) {
+          final ButtonGroup group = new ButtonGroup();
+          menu.add(createCameraViewMenu(CameraView.INITIAL, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.LEFT, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.RIGHT, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.FRONT, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.BACK, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.TOP, view3d, group));
+          menu.add(createCameraViewMenu(CameraView.BOTTOM, view3d, group));
+        }
+      }
+    }
+    return menu;
+  }
+
+  private JMenuItem createCameraViewMenu(View view, View3d view3d, ButtonGroup group) {
+    JRadioButtonMenuItem menuItem = new JRadioButtonMenuItem(view.title());
+    Camera c = view3d.getCamera();
+    ViewData viewData =
+        new ViewData(view.title(), c.getPosition(), view.rotation(), c.getZoomFactor());
+    menuItem.addActionListener(e -> c.setCameraView(viewData));
+    group.add(menuItem);
+    if (c.getRotation().equals(view.rotation(), 0.01)) {
+      group.setSelected(menuItem.getModel(), true);
+    }
+    return menuItem;
+  }
+
+  public JMenu getLutMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ComboItemListener<Preset>> action = getAction(ActionVol.VOL_PRESET);
+      if (action.isPresent()) {
+        Modality curModality = Modality.DEFAULT;
+        if (getSelectedViewPane() instanceof View3d view3d) {
+          curModality = view3d.getVolTexture().getModality();
+        }
+        PresetRadioMenu radioMenu = new PresetRadioMenu();
+        radioMenu.setModel(action.get().getModel());
+        menu =
+            radioMenu.createMenu(
+                ActionVol.VOL_PRESET.getTitle(), ResourceUtil.getIcon(ActionIcon.LUT), curModality);
+      }
+    }
+    return menu;
+  }
+
+  public JMenu getViewTypeMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ComboItemListener<RenderingType>> viewTypeAction =
+          getAction(ActionVol.RENDERING_TYPE);
+      if (viewTypeAction.isPresent()) {
+        menu =
+            viewTypeAction.get().createUnregisteredRadioMenu(ActionVol.RENDERING_TYPE.getTitle());
+      }
+    }
+    return menu;
+  }
+
+  public JCheckBoxMenuItem getShadingMenu(String prop) {
+    JCheckBoxMenuItem menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ToggleButtonListener> shadingAction = getAction(ActionVol.VOL_SHADING);
+      if (shadingAction.isPresent()) {
+        menu =
+            shadingAction
+                .get()
+                .createUnregisteredJCCheckBoxMenuItem(ActionVol.VOL_SHADING.getTitle());
+      }
+    }
+    return menu;
+  }
+
+  public JCheckBoxMenuItem getCinematicMenu(String prop) {
+    JCheckBoxMenuItem menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ToggleButtonListener> cinematicAction = getAction(ActionVol.VOL_CINEMATIC);
+      if (cinematicAction.isPresent()) {
+        menu =
+            cinematicAction
+                .get()
+                .createUnregisteredJCCheckBoxMenuItem(ActionVol.VOL_CINEMATIC.getTitle());
+      }
+    }
+    return menu;
+  }
+
+  public JCheckBoxMenuItem getSProjectionMenu(String prop) {
+    JCheckBoxMenuItem menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ToggleButtonListener> shadingAction = getAction(ActionVol.VOL_PROJECTION);
+      if (shadingAction.isPresent()) {
+        menu =
+            shadingAction
+                .get()
+                .createUnregisteredJCCheckBoxMenuItem(
+                    ActionVol.VOL_PROJECTION.getTitle(),
+                    ResourceUtil.getIcon(ActionIcon.ORTHOGRAPHIC));
+      }
+    }
+    return menu;
+  }
+
+  public JMenu getMprCutMenu(String prop) {
+    JMenu menu = null;
+    if (GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      Optional<ComboItemListener<CrosshairCutMode>> crosshairCutModeAction =
+          getAction(ActionVol.CROSSHAIR_CUT_MODE);
+      if (crosshairCutModeAction.isPresent()) {
+        menu =
+            crosshairCutModeAction
+                .get()
+                .createUnregisteredRadioMenu(
+                    ActionVol.CROSSHAIR_CUT_MODE.getTitle(),
+                    ResourceUtil.getIcon(ActionIcon.CROSSHAIR));
+      }
+    }
+    return menu;
+  }
+}

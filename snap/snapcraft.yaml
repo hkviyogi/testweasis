@@ -1,0 +1,143 @@
+name: weasis
+title: Weasis
+base: core24
+version: '4.8.1'
+summary: A free/libre/open medical DICOM viewer
+description: |
+  Weasis is a multipurpose standalone and web-based DICOM viewer with 
+  a highly modular architecture. It is a very popular clinical viewer 
+  used in healthcare by hospitals, health networks, multicenter research 
+  trials, and patients.
+  
+  Note: With Snap, the .weasis directory is now located in /home/<username>/snap/weasis/current/.
+  
+  Key features:
+  - Flexible integration to PACS, VNA, RIS, HIS or PHR
+  - Responsive user interface and work well on high DPI screens
+  - Web access through weasis protocol
+  - Multi-language support
+  - Configuration of preferences on server-side and client-side
+  - API for building custom plug-ins
+  - DICOM Send (storeSCU and STOW-RS)
+  - DICOM Query/Retrieve (C-GET, C-MOVE and WADO-URI) and DICOMweb (QUERY and RETRIEVE)
+  - Dicomizer module (allow importing standard images and convert them in DICOM)
+license: Apache-2.0
+grade: stable
+confinement: strict
+platforms:
+  amd64:
+    build-on: [amd64]
+  arm64:
+    build-on: [arm64]
+
+plugs:
+  desktop:
+    mount-host-font-cache: false
+  gtk-3-themes:
+    interface: content
+    target: $SNAP/data-dir/themes
+    default-provider: gtk-common-themes
+  icon-themes:
+    interface: content
+    target: $SNAP/data-dir/icons
+    default-provider: gtk-common-themes
+  sound-themes:
+    interface: content
+    target: $SNAP/data-dir/sounds
+    default-provider: gtk-common-themes
+  gnome-46-2404:
+    interface: content
+    target: $SNAP/gnome-platform
+    default-provider: gnome-46-2404
+  gpu-2404:
+    interface: content
+    target: $SNAP/gpu-2404
+    default-provider: mesa-2404
+
+layout:
+  /usr/bin/lpr:
+    bind-file: $SNAP/usr/bin/lpr
+
+parts:
+  remote-openjdk:
+    plugin: dump
+    source:
+      - on amd64: https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_x64_linux_hotspot_27.0.1.1_4.tar.gz
+      - on arm64: https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.0.2%2B1/OpenJDK27U-jdk_aarch64_linux_hotspot_27.0.1.0.2_1.tar.gz
+    source-checksum:
+      - on amd64: sha256/005e57ee860978acfeeff1be2b30f770664fe2b941e9b803c61c76992086d107
+      - on arm64: sha256/5ddacf925244a00b60cac828b61ff2f67a68cd32b8dfe5cee1405e333b4589e5
+    organize:
+      '*': java-runtime/
+    override-stage: 'true'
+    override-prime: 'true'
+
+  remote-weasis-build:
+    after: [remote-openjdk]
+    plugin: dump
+    stage-packages:
+      - libc6
+      - xdg-utils
+      - zlib1g
+      - libstdc++6
+      - libgcc-s1
+    #source: weasis-distributions/target/native-dist/weasis-native.zip
+    source: https://github.com/nroduit/Weasis/releases/download/v4.8.1/weasis-native.zip
+    source-checksum: sha256/e4e2573b284ffb1e6d6cee89c8ce61beb2a14ade8b34306eb7e32e0016ff36c1
+    organize:
+      '*': weasis-native/
+    override-stage: 'true'
+    override-prime: 'true'
+
+  weasis:
+    after: [remote-weasis-build]
+    plugin: nil
+    source: .
+    source-type: local
+    source-subdir: weasis-distributions
+    override-build: |
+      echo "Preparing Weasis build environment..."
+      WEASIS_REMOTE=$(echo ${CRAFT_PART_INSTALL} | sed 's|parts/weasis/|parts/remote-weasis-build/|g')
+      WEASIS_JDK=$(echo ${CRAFT_PART_INSTALL} | sed 's|parts/weasis/|parts/remote-openjdk/|g')
+      cp -Rf ${WEASIS_REMOTE}/weasis-native ${CRAFT_PART_BUILD}/
+      weasis-native/build/script/package-weasis.sh --output ${CRAFT_PART_INSTALL} --no-installer --jdk ${WEASIS_JDK}/java-runtime
+      mv ${CRAFT_PART_INSTALL}/Weasis/* ${CRAFT_PART_INSTALL}/
+      rm -rf ${CRAFT_PART_INSTALL}/Weasis
+      craftctl default
+
+apps:
+  weasis:
+    extensions: [gnome]
+    command: bin/Weasis
+    environment:
+      _JAVA_OPTIONS: -Duser.home=$SNAP_USER_DATA
+    plugs:
+      - network
+      - desktop
+      - x11
+      - home
+      - network-bind
+      - gsettings
+      - opengl
+      - avahi-control
+      - mount-observe
+      - removable-media
+      - cups-control
+  
+  dicomizer:
+    extensions: [gnome]
+    command: bin/Dicomizer
+    environment:
+      _JAVA_OPTIONS: -Duser.home=$SNAP_USER_DATA
+    plugs:
+      - network
+      - desktop
+      - x11
+      - home
+      - network-bind
+      - gsettings
+      - opengl
+      - avahi-control
+      - mount-observe
+      - removable-media
+      - cups-control

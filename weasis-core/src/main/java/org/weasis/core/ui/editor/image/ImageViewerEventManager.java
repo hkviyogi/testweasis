@@ -1,0 +1,1026 @@
+/*
+ * Copyright (c) 2009-2020 Weasis Team and other contributors.
+ *
+ * This program and the accompanying materials are made available under the terms of the Eclipse
+ * Public License 2.0 which is available at https://www.eclipse.org/legal/epl-2.0, or the Apache
+ * License, Version 2.0 which is available at https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+ */
+package org.weasis.core.ui.editor.image;
+
+import java.awt.event.ActionEvent;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
+import java.awt.event.MouseWheelEvent;
+import java.awt.geom.Point2D;
+import java.beans.PropertyChangeListener;
+import java.text.MessageFormat;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import javax.swing.BoundedRangeModel;
+import javax.swing.JCheckBoxMenuItem;
+import javax.swing.JMenu;
+import javax.swing.JSeparator;
+import javax.swing.SwingUtilities;
+import javax.swing.event.SwingPropertyChangeSupport;
+import org.weasis.core.Messages;
+import org.weasis.core.api.gui.layout.MigLayoutModel;
+import org.weasis.core.api.gui.util.ActionState;
+import org.weasis.core.api.gui.util.ActionW;
+import org.weasis.core.api.gui.util.ComboItemListener;
+import org.weasis.core.api.gui.util.DecFormatter;
+import org.weasis.core.api.gui.util.Feature;
+import org.weasis.core.api.gui.util.Filter;
+import org.weasis.core.api.gui.util.GuiExecutor;
+import org.weasis.core.api.gui.util.GuiUtils;
+import org.weasis.core.api.gui.util.ShortcutActions;
+import org.weasis.core.api.gui.util.ShortcutManager;
+import org.weasis.core.api.gui.util.SliderChangeListener;
+import org.weasis.core.api.gui.util.SliderCineListener;
+import org.weasis.core.api.gui.util.SliderCineListener.TIME;
+import org.weasis.core.api.gui.util.ToggleButtonListener;
+import org.weasis.core.api.image.util.Unit;
+import org.weasis.core.api.media.data.ImageElement;
+import org.weasis.core.api.media.data.MediaSeries;
+import org.weasis.core.api.media.data.Series;
+import org.weasis.core.api.service.WProperties;
+import org.weasis.core.ui.editor.SeriesViewerEvent;
+import org.weasis.core.ui.editor.SeriesViewerEvent.EVENT;
+import org.weasis.core.ui.editor.SeriesViewerListener;
+import org.weasis.core.ui.editor.image.SynchData.SyncState;
+import org.weasis.core.ui.editor.image.dockable.MeasureTool;
+import org.weasis.core.ui.launcher.Launcher;
+import org.weasis.core.ui.model.graphic.Graphic;
+import org.weasis.core.ui.model.graphic.GraphicRegistry;
+import org.weasis.core.ui.model.graphic.ToolCategory;
+import org.weasis.core.ui.model.graphic.profile.MeasurementProfileRegistry;
+import org.weasis.core.ui.model.graphic.profile.MeasurementProfiles;
+import org.weasis.core.ui.model.utils.bean.PanPoint;
+import org.weasis.core.ui.model.utils.imp.DefaultViewModel;
+import org.weasis.core.ui.pref.ZoomSetting;
+import org.weasis.core.ui.util.ColorLayerUI;
+import org.weasis.core.ui.util.PrintDialog;
+
+public abstract class ImageViewerEventManager<E extends ImageElement> implements KeyListener {
+  public static final int WINDOW_SMALLEST = 0;
+  public static final int WINDOW_LARGEST = 4096;
+  public static final int WINDOW_DEFAULT = 700;
+  public static final int LEVEL_SMALLEST = 0;
+  public static final int LEVEL_LARGEST = 4096;
+  public static final int LEVEL_DEFAULT = 300;
+
+  protected final ArrayList<SeriesViewerListener> seriesViewerListeners = new ArrayList<>();
+  protected final MouseActions mouseActions = new MouseActions(null);
+  protected final ZoomSetting zoomSetting = new ZoomSetting();
+  protected final WProperties options = new WProperties();
+  // Manages all PropertyChangeListeners in EDT
+  protected final SwingPropertyChangeSupport propertySupport = new SwingPropertyChangeSupport(this);
+  protected final HashMap<Feature<? extends ActionState>, ActionState> actions = new HashMap<>();
+  protected final SynchManager<E> synchManager;
+  private final ShortcutActions commonShortcuts = buildCommonShortcuts();
+  private final ShortcutActions viewShortcuts = buildViewShortcuts();
+
+  protected volatile boolean enabledAction = true;
+  protected ImageViewerPlugin<E> selectedView2dContainer;
+
+  protected ImageViewerEventManager() {
+    super();
+    this.synchManager = createSynchManager();
+  }
+
+  public void setAction(ActionState action) {
+    actions.put(action.getActionW(), action);
+  }
+
+  public void removeAction(Feature<?> action) {
+    actions.remove(action);
+  }
+
+  /**
+   * Factory method to create the appropriate SynchManager for this event manager. Subclasses can
+   * override this to provide specialized synchronization behavior.
+   */
+  protected SynchManager<E> createSynchManager() {
+    return new DefaultSynchManager<>(this);
+  }
+
+  protected SliderCineListener getMoveTroughSliceAction(
+      double speed, final TIME time, double mouseSensitivity) {
+    return new SliderCineListener(ActionW.SCROLL_SERIES, 1, 2, 1, speed, time, mouseSensitivity) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+
+        ViewCanvas<ImageElement> view2d = null;
+        Series<ImageElement> series = null;
+        SynchCineEvent mediaEvent = null;
+        ImageElement image = null;
+
+        if (selectedView2dContainer != null) {
+          view2d = (ViewCanvas<ImageElement>) selectedView2dContainer.getSelectedViewCanvas();
+        }
+
+        if (view2d != null && view2d.getSeries() instanceof Series) {
+          series = (Series<ImageElement>) view2d.getSeries();
+          if (series != null) {
+            // Model contains display value, value-1 is the index value of a sequence
+            int index = model.getValue() - 1;
+            image =
+                series.getMedia(
+                    index,
+                    (Filter<ImageElement>) view2d.getActionValue(ActionW.FILTERED_SERIES.cmd()),
+                    view2d.getCurrentSortComparator());
+            mediaEvent = new SynchCineEvent(view2d, image, index);
+            // Ensure to load image before calling the default preset (requires pixel min and max)
+            if (image != null && !image.isImageAvailable()) {
+              image.getImage();
+            }
+          }
+        }
+
+        SynchData synchData =
+            (SynchData) getSelectedViewPane().getActionsInView().get(ActionW.SYNCH_LINK.cmd());
+        if (synchData != null && synchData.isSynchActivated()) {
+          firePropertyChange(ActionW.SYNCH.cmd(), null, mediaEvent);
+        }
+        if (image != null) {
+          fireSeriesViewerListeners(
+              new SeriesViewerEvent(selectedView2dContainer, series, image, EVENT.SELECT));
+        }
+      }
+
+      @Override
+      public void mouseWheelMoved(MouseWheelEvent e) {
+        setSliderValue(getSliderValue() + e.getWheelRotation());
+      }
+    };
+  }
+
+  protected ToggleButtonListener newLoopSweepAction() {
+    return new ToggleButtonListener(ActionW.CINE_SWEEP, false) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        getAction(ActionW.SCROLL_SERIES).ifPresent(a -> a.setSweeping(selected));
+      }
+    };
+  }
+
+  protected SliderChangeListener newWindowAction() {
+
+    return new SliderChangeListener(
+        ActionW.WINDOW, WINDOW_SMALLEST, WINDOW_LARGEST, WINDOW_DEFAULT, true, 1.25) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(), getActionW().cmd(), toModelValue(model.getValue())));
+        if (selectedView2dContainer != null) {
+          fireSeriesViewerListeners(
+              new SeriesViewerEvent(selectedView2dContainer, null, null, EVENT.WIN_LEVEL));
+        }
+      }
+    };
+  }
+
+  protected SliderChangeListener newLevelAction() {
+    return new SliderChangeListener(
+        ActionW.LEVEL, LEVEL_SMALLEST, LEVEL_LARGEST, LEVEL_DEFAULT, true, 1.25) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(), getActionW().cmd(), toModelValue(model.getValue())));
+        if (selectedView2dContainer != null) {
+          fireSeriesViewerListeners(
+              new SeriesViewerEvent(selectedView2dContainer, null, null, EVENT.WIN_LEVEL));
+        }
+      }
+    };
+  }
+
+  protected SliderChangeListener newRotateAction() {
+    return new SliderChangeListener(ActionW.ROTATION, 0, 360, 0, true, 0.25) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), getActionW().cmd(), model.getValue()));
+      }
+
+      @Override
+      public String getValueToDisplay() {
+        return getSliderValue() + " °";
+      }
+    };
+  }
+
+  protected SliderChangeListener newZoomAction() {
+
+    return new SliderChangeListener(
+        ActionW.ZOOM, DefaultViewModel.SCALE_MIN, DefaultViewModel.SCALE_MAX, 1.0, true, 0.3, 300) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(), getActionW().cmd(), toModelValue(model.getValue())));
+      }
+
+      @Override
+      public String getValueToDisplay() {
+        return DecFormatter.percentTwoDecimal(getRealValue());
+      }
+
+      @Override
+      public int toSliderValue(double viewScale) {
+        double v = Math.log(viewScale) / Math.log(DefaultViewModel.SCALE_MAX) * getSliderMax();
+        return (int) Math.round(v);
+      }
+
+      @Override
+      public double toModelValue(int sliderValue) {
+        double v = sliderValue / (double) getSliderMax();
+        double viewScale = Math.exp(v * Math.log(DefaultViewModel.SCALE_MAX));
+        return roundAndCropViewScale(
+            viewScale, DefaultViewModel.SCALE_MIN, DefaultViewModel.SCALE_MAX);
+      }
+    };
+  }
+
+  protected PannerListener newPanAction() {
+    return new PannerListener(ActionW.PAN, null) {
+
+      @Override
+      public void pointChanged(Point2D point) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), getActionW().cmd(), point));
+      }
+    };
+  }
+
+  protected CrosshairListener newCrosshairAction() {
+    return new CrosshairListener(ActionW.CROSSHAIR, null) {
+
+      @Override
+      public void pointChanged(PanPoint point) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), getActionW().cmd(), point));
+      }
+    };
+  }
+
+  protected ToggleButtonListener newFlipAction() {
+    return new ToggleButtonListener(ActionW.FLIP, false) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  protected ToggleButtonListener newInverseLutAction() {
+    return new ToggleButtonListener(ActionW.INVERT_LUT, false) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+        if (selectedView2dContainer != null) {
+          fireSeriesViewerListeners(
+              new SeriesViewerEvent(selectedView2dContainer, null, null, EVENT.LUT));
+        }
+      }
+    };
+  }
+
+  protected ToggleButtonListener newLensAction() {
+    return new ToggleButtonListener(ActionW.LENS, false) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  protected SliderChangeListener newLensZoomAction() {
+    return new SliderChangeListener(
+        ActionW.LENS_ZOOM,
+        DefaultViewModel.SCALE_MIN,
+        DefaultViewModel.SCALE_MAX,
+        2.0,
+        true,
+        0.3,
+        300) {
+
+      @Override
+      public void stateChanged(BoundedRangeModel model) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(
+                getSelectedViewPane(), getActionW().cmd(), toModelValue(model.getValue())));
+      }
+
+      @Override
+      public String getValueToDisplay() {
+        return DecFormatter.percentTwoDecimal(getRealValue());
+      }
+
+      @Override
+      public int toSliderValue(double viewScale) {
+        double v = Math.log(viewScale) / Math.log(DefaultViewModel.SCALE_MAX) * getSliderMax();
+        return (int) Math.round(v);
+      }
+
+      @Override
+      public double toModelValue(int sliderValue) {
+        double v = sliderValue / (double) getSliderMax();
+        double viewScale = Math.exp(v * Math.log(DefaultViewModel.SCALE_MAX));
+        return roundAndCropViewScale(
+            viewScale, DefaultViewModel.SCALE_MIN, DefaultViewModel.SCALE_MAX);
+      }
+    };
+  }
+
+  protected ComboItemListener<MigLayoutModel> newLayoutAction(MigLayoutModel[] layouts) {
+    return new ComboItemListener<>(
+        ActionW.LAYOUT, Optional.ofNullable(layouts).orElseGet(() -> new MigLayoutModel[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        if (selectedView2dContainer != null && object instanceof MigLayoutModel layoutModel) {
+          // change layout
+          clearAllPropertyChangeListeners();
+          ViewCanvas<E> view = selectedView2dContainer.getSelectedViewCanvas();
+          selectedView2dContainer.setLayoutModel(layoutModel);
+          if (!selectedView2dContainer.isContainingView(view)) {
+            view = selectedView2dContainer.getSelectedViewCanvas();
+          }
+          selectedView2dContainer.setSelectedImagePane(view);
+          getAction(ActionW.SYNCH)
+              .ifPresent(
+                  s -> selectedView2dContainer.setSynchView((SynchView) s.getSelectedItem()));
+        }
+      }
+    };
+  }
+
+  protected ComboItemListener<SynchView> newSynchAction(SynchView defaultSynchView) {
+    return new ComboItemListener<>(ActionW.SYNCH, new SynchView[] {defaultSynchView}) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        if (object instanceof SynchView synchView && selectedView2dContainer != null) {
+          selectedView2dContainer.setSynchView(synchView);
+        }
+      }
+    };
+  }
+
+  protected ToggleButtonListener newSynchModeAction() {
+    return new ToggleButtonListener(ActionW.SYNCH_MODE, false) {
+      @Override
+      public void actionPerformed(boolean selected) {
+        getAction(ActionW.SYNCH)
+            .ifPresent(
+                a -> {
+                  if (a.getSelectedItem() instanceof SynchView sel) {
+                    // If selected is false, deactivate manual sync, if selected is true, manual
+                    // sync is deactivated as well since it must be set from the view
+                    sel.getSynchData().setManualSyncState(SyncState.OFF);
+                    sel.getSynchData().setAutoSyncState(SyncState.OFF);
+                    sel.getSynchData().setOriginal(selected);
+                    refreshAllContainers(sel);
+                  }
+                });
+      }
+    };
+  }
+
+  /**
+   * Re-register property change listeners and refresh per-view sync button state across every open
+   * container served by this event manager — needed because the SYNCH toggle is global state but
+   * each container's views must be re-wired and repainted, not just the selected container's.
+   */
+  private void refreshAllContainers(SynchView sel) {
+    clearAllPropertyChangeListeners();
+    ImageViewerPlugin<E> selectedContainer = getSelectedView2dContainer();
+    if (selectedContainer != null) {
+      synchManager.updateAllListeners(selectedContainer, sel);
+      restoreTiledPaneSynch(selectedContainer);
+    }
+    List<ViewerPlugin<?>> plugins = GuiUtils.getUICore().getViewerPlugins();
+    synchronized (plugins) {
+      for (ViewerPlugin<?> p : plugins) {
+        if (p instanceof ImageViewerPlugin<?> ivp
+            && ivp != selectedContainer
+            && ivp.getEventManager() == this) {
+          @SuppressWarnings("unchecked")
+          ImageViewerPlugin<E> typed = (ImageViewerPlugin<E>) ivp;
+          synchManager.updateAllListeners(typed, sel);
+          restoreTiledPaneSynch(typed);
+        }
+      }
+    }
+  }
+
+  protected ToggleButtonListener newInverseStackAction() {
+    return new ToggleButtonListener(ActionW.INVERSE_STACK, false) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+      }
+    };
+  }
+
+  /** Measurement palette fed by the {@link GraphicRegistry} and refreshed when it changes. */
+  protected ComboItemListener<Graphic> newMeasurementAction() {
+    return newToolAction(ActionW.DRAW_MEASURE, ToolCategory.MEASURE);
+  }
+
+  /** Drawing palette fed by the {@link GraphicRegistry} and refreshed when it changes. */
+  protected ComboItemListener<Graphic> newDrawAction() {
+    return newToolAction(ActionW.DRAW_GRAPHICS, ToolCategory.DRAW);
+  }
+
+  private static ComboItemListener<Graphic> newToolAction(
+      Feature<ComboItemListener<Graphic>> action, ToolCategory category) {
+    ComboItemListener<Graphic> listener =
+        new ComboItemListener<>(
+            action, MeasurementProfiles.activeTools(category).toArray(new Graphic[0])) {
+          @Override
+          public void itemStateChanged(Object object) {
+            // Do nothing
+          }
+        };
+    Runnable refresh =
+        () ->
+            GuiExecutor.execute(
+                () ->
+                    listener.setDataListWithoutTriggerAction(
+                        MeasurementProfiles.activeTools(category).toArray(new Graphic[0])));
+    GraphicRegistry.getInstance().addListener(refresh);
+    MeasurementProfileRegistry.getInstance().addListener(refresh);
+    return listener;
+  }
+
+  protected static ComboItemListener<Graphic> newMeasurementAction(Graphic[] graphics) {
+    return new ComboItemListener<>(
+        ActionW.DRAW_MEASURE, Optional.ofNullable(graphics).orElseGet(() -> new Graphic[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        // Do nothing
+      }
+    };
+  }
+
+  protected static ComboItemListener<Graphic> newDrawAction(Graphic[] graphics) {
+    return new ComboItemListener<>(
+        ActionW.DRAW_GRAPHICS, Optional.ofNullable(graphics).orElseGet(() -> new Graphic[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        // Do nothing
+      }
+    };
+  }
+
+  protected ToggleButtonListener newDrawOnlyOnceAction() {
+    return new ToggleButtonListener(ActionW.DRAW_ONLY_ONCE, true) {
+
+      @Override
+      public void actionPerformed(boolean selected) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(),
+            null,
+            new SynchEvent(getSelectedViewPane(), action.cmd(), selected));
+        MeasureTool.viewSetting.setDrawOnlyOnce(selected);
+      }
+    };
+  }
+
+  protected ComboItemListener<Unit> newSpatialUnit(Unit[] units) {
+    return new ComboItemListener<>(
+        ActionW.SPATIAL_UNIT, Optional.ofNullable(units).orElseGet(() -> new Unit[0])) {
+
+      @Override
+      public void itemStateChanged(Object object) {
+        firePropertyChange(
+            ActionW.SYNCH.cmd(), null, new SynchEvent(getSelectedViewPane(), action.cmd(), object));
+      }
+    };
+  }
+
+  public abstract boolean updateComponentsListener(ViewCanvas<E> viewCanvas);
+
+  public static double roundAndCropViewScale(
+      double viewScale, double minViewScale, double maxViewScale) {
+    double ratio = viewScale;
+    ratio *= 1000.0;
+    double v = Math.floor(ratio);
+    if (ratio - v >= 0.5) {
+      v += 0.5;
+    }
+    ratio = v / 1000.0;
+    if (ratio < minViewScale) {
+      ratio = minViewScale;
+    }
+    if (ratio > maxViewScale) {
+      ratio = maxViewScale;
+    }
+    return ratio;
+  }
+
+  /** Fire property change event. */
+  protected void firePropertyChange(String propertyName, Object oldValue, Object newValue) {
+    propertySupport.firePropertyChange(propertyName, oldValue, newValue);
+  }
+
+  /** Add a property change listener. */
+  public void addPropertyChangeListener(String propertyName, PropertyChangeListener listener) {
+    propertySupport.addPropertyChangeListener(propertyName, listener);
+  }
+
+  /** Remove a property change listener. */
+  public void removePropertyChangeListener(String propertyName, PropertyChangeListener listener) {
+    propertySupport.removePropertyChangeListener(propertyName, listener);
+  }
+
+  public void addSeriesViewerListener(SeriesViewerListener listener) {
+    if (!seriesViewerListeners.contains(listener)) {
+      seriesViewerListeners.add(listener);
+    }
+  }
+
+  /** Remove a property change listener. */
+  public void removeSeriesViewerListener(SeriesViewerListener listener) {
+    seriesViewerListeners.remove(listener);
+  }
+
+  public void fireSeriesViewerListeners(SeriesViewerEvent event) {
+    if (event != null) {
+      for (SeriesViewerListener listener : seriesViewerListeners) {
+        listener.changingViewContentEvent(event);
+      }
+    }
+  }
+
+  public void clearAllPropertyChangeListeners() {
+    PropertyChangeListener[] changeListeners = propertySupport.getPropertyChangeListeners();
+    for (PropertyChangeListener propertyChangeListener : changeListeners) {
+      propertySupport.removePropertyChangeListener(propertyChangeListener);
+    }
+  }
+
+  public <T> Optional<T> getAction(Feature<T> feature) {
+    return Optional.ofNullable((T) actions.get(feature));
+  }
+
+  public boolean isActionRegistered(Feature<?> feature) {
+    if (feature != null) {
+      return actions.containsKey(feature);
+    }
+    return false;
+  }
+
+  public boolean isActionEnabled(Feature<?> feature) {
+    if (feature != null) {
+      ActionState action = actions.get(feature);
+      if (action != null) {
+        return action.isActionEnabled();
+      }
+    }
+    return false;
+  }
+
+  public Optional<Feature<? extends ActionState>> getActionKey(String command) {
+    if (command == null) {
+      return Optional.empty();
+    }
+    return actions.keySet().stream().filter(k -> k.cmd().equals(command)).findFirst();
+  }
+
+  public <T> Optional<T> getActionFromActionKey(String command, Class<T> type) {
+    if (command == null) {
+      return Optional.empty();
+    }
+    Objects.requireNonNull(type);
+
+    return actions.keySet().stream()
+        .filter(k -> k.cmd().equals(command))
+        .findFirst()
+        .map(actions::get)
+        .filter(type::isInstance)
+        .map(type::cast);
+  }
+
+  public Optional<Feature<? extends ActionState>> getLeftMouseActionFromKeyEvent(
+      int keyEvent, int modifier) {
+    if (keyEvent == 0) {
+      return Optional.empty();
+    }
+    return actions.keySet().stream()
+        .filter(k -> k != null && k.getKeyCode() == keyEvent && k.getModifier() == modifier)
+        .findFirst();
+  }
+
+  public void changeLeftMouseAction(String command) {
+    ImageViewerPlugin<E> view = getSelectedView2dContainer();
+    if (view != null) {
+      ViewerToolBar<E> toolBar = view.getViewerToolBar();
+      if (toolBar != null) {
+        MouseActions mActions = getMouseActions();
+        if (!command.equals(mActions.getAction(MouseActions.T_LEFT))) {
+          mActions.setAction(MouseActions.T_LEFT, command);
+          view.setMouseActions(mActions);
+          toolBar.changeButtonState(MouseActions.T_LEFT, command);
+        }
+      }
+    }
+  }
+
+  public void nextLeftMouseAction() {
+    ImageViewerPlugin<E> view = getSelectedView2dContainer();
+    if (view != null) {
+      @SuppressWarnings("unchecked")
+      ViewerToolBar<E> toolBar = view.getViewerToolBar();
+      if (toolBar != null) {
+        String command =
+            ViewerToolBar.getNextCommand(
+                    ViewerToolBar.actionsButtons, toolBar.getMouseLeft().getActionCommand())
+                .cmd();
+        changeLeftMouseAction(command);
+      }
+    }
+  }
+
+  public Optional<Feature<? extends ActionState>> getMouseAction(int modifiers) {
+    Optional<Feature<? extends ActionState>> action = Optional.empty();
+    // left mouse button, always active
+    if ((modifiers & InputEvent.BUTTON1_DOWN_MASK) != 0) {
+      action = getActionKey(mouseActions.getLeft());
+    }
+    // middle mouse button
+    else if ((modifiers & InputEvent.BUTTON2_DOWN_MASK) != 0
+        && ((mouseActions.getActiveButtons() & InputEvent.BUTTON2_DOWN_MASK) != 0)) {
+      action = getActionKey(mouseActions.getMiddle());
+    }
+    // right mouse button
+    else if ((modifiers & InputEvent.BUTTON3_DOWN_MASK) != 0
+        && ((mouseActions.getActiveButtons() & InputEvent.BUTTON3_DOWN_MASK) != 0)) {
+      action = getActionKey(mouseActions.getRight());
+    }
+    return action;
+  }
+
+  public Collection<ActionState> getAllActionValues() {
+    return actions.values().stream().filter(Objects::nonNull).toList();
+  }
+
+  public MouseActions getMouseActions() {
+    return mouseActions;
+  }
+
+  public ZoomSetting getZoomSetting() {
+    return zoomSetting;
+  }
+
+  public WProperties getOptions() {
+    return options;
+  }
+
+  public synchronized void enableActions(boolean enabled) {
+    enabledAction = enabled;
+    for (ActionState a : getAllActionValues()) {
+      a.enableAction(enabled);
+    }
+  }
+
+  public ViewCanvas<E> getSelectedViewPane() {
+    ImageViewerPlugin<E> container = selectedView2dContainer;
+    if (container != null) {
+      return container.getSelectedViewCanvas();
+    }
+    return null;
+  }
+
+  public ViewportPane<E> getSelectedViewPortPane() {
+    ImageViewerPlugin<E> container = selectedView2dContainer;
+    if (container != null) {
+      return container.getSelectedViewportPane();
+    }
+    return null;
+  }
+
+  /**
+   * Builds a "Viewport Layout" submenu that lets the user switch the selected {@link ViewportPane}
+   * between STACK mode and various TILED presets.
+   *
+   * @param prop preference key enabling the menu; {@code null} to always show it
+   * @return the menu, or {@code null} when the selected container does not support viewport panes
+   *     or the menu is disabled by the preference
+   */
+  public JMenu getViewportLayoutMenu(String prop) {
+    ImageViewerPlugin<E> container = getSelectedView2dContainer();
+    ViewportPane<E> pane = getSelectedViewPortPane();
+    if (container == null
+        || !container.supportsViewportPanes()
+        || pane == null
+        || !GuiUtils.getUICore().getSystemPreferences().getBooleanProperty(prop, true)) {
+      return null;
+    }
+
+    JMenu menu = new JMenu(Messages.getString("ImageViewerEventManager.viewport_layout"));
+
+    boolean isTiled = pane.isTiled();
+    JCheckBoxMenuItem stackItem =
+        new JCheckBoxMenuItem(
+            Messages.getString("ImageViewerEventManager.viewport_stack"), !isTiled);
+    stackItem.addActionListener(
+        e -> {
+          pane.switchToStack();
+          updateComponentsListener(pane.getSelectedCanvas());
+        });
+    menu.add(stackItem);
+    menu.add(new JSeparator());
+
+    // Rows then columns, as the names of the layouts (1x2 is one row of two views)
+    int[][] presets = {{1, 2}, {2, 1}, {2, 2}, {2, 3}, {3, 2}, {3, 3}, {4, 4}};
+    for (int[] preset : presets) {
+      int rows = preset[0];
+      int cols = preset[1];
+      boolean isCurrent = isTiled && pane.getTiledCols() == cols && pane.getTiledRows() == rows;
+
+      String label =
+          MessageFormat.format(
+              Messages.getString("ImageViewerEventManager.viewport_tiled"), rows, cols);
+      JCheckBoxMenuItem item = new JCheckBoxMenuItem(label, isCurrent);
+      item.addActionListener(
+          e -> {
+            if (!isCurrent) {
+              pane.switchToTiled(cols, rows, () -> container.createDefaultView(null));
+              updateComponentsListener(pane.getSelectedCanvas());
+            }
+          });
+      menu.add(item);
+    }
+    return menu;
+  }
+
+  public ImageViewerPlugin<E> getSelectedView2dContainer() {
+    return selectedView2dContainer;
+  }
+
+  public void updateAllListeners(ImageViewerPlugin<E> viewerPlugin, SynchView synchView) {
+    clearAllPropertyChangeListeners();
+    synchManager.updateAllListeners(viewerPlugin, synchView);
+    restoreTiledPaneSynch(viewerPlugin);
+  }
+
+  /**
+   * Restores the TILE synchronization of every tiled {@link ViewportPane} after the global listener
+   * rebuild (which removes all SYNCH listeners), and adapts the scroll range when the selected
+   * canvas belongs to a tiled pane so the last tiles cannot run past the series end.
+   */
+  private void restoreTiledPaneSynch(ImageViewerPlugin<E> viewerPlugin) {
+    if (viewerPlugin == null) {
+      return;
+    }
+    for (ViewportPane<E> pane : viewerPlugin.getViewportPanes()) {
+      pane.updateSynchRegistration();
+    }
+
+    ViewportPane<E> selectedPane = viewerPlugin.getSelectedViewportPane();
+    if (selectedPane != null && selectedPane.isTiled()) {
+      ViewCanvas<E> canvas = selectedPane.getSelectedCanvas();
+      MediaSeries<E> series = canvas.getSeries();
+      if (series != null) {
+        @SuppressWarnings("unchecked")
+        Filter<E> filter = (Filter<E>) canvas.getActionValue(ActionW.FILTERED_SERIES.cmd());
+        int max = tiledScrollMax(series.size(filter), selectedPane.getAllViewCanvases().size());
+        int value = Math.max(1, canvas.getFrameIndex() - canvas.getTileOffset() + 1);
+        getAction(ActionW.SCROLL_SERIES)
+            .ifPresent(a -> a.setSliderMinMaxValue(1, max, value, false));
+      }
+    }
+  }
+
+  /**
+   * The last position of the scroll slider (from 1) of a tiled pane: the first tile shows the image
+   * at that position and the last tile the last image of the series.
+   */
+  static int tiledScrollMax(int imageCount, int tileCount) {
+    return Math.max(imageCount - tileCount + 1, 1);
+  }
+
+  protected boolean commonDisplayShortcuts(KeyEvent e) {
+    return commonShortcuts.dispatch(e);
+  }
+
+  /** Shortcuts of the selected view, evaluated before the mouse action keys. */
+  boolean dispatchViewShortcuts(KeyEvent e) {
+    return viewShortcuts.dispatch(e);
+  }
+
+  private ShortcutActions buildCommonShortcuts() {
+    return new ShortcutActions()
+        .on(ShortcutManager.ID_VIEWER_ESCAPE, this::resetDisplay)
+        .on(ActionW.CINESTART.cmd(), this::toggleCine)
+        .on(ShortcutManager.ID_VIEWER_PRINT, this::showPrintDialog)
+        .on(ShortcutManager.ID_VIEWER_SCREENSHOT, () -> capture(CaptureAction.SCREENSHOT))
+        .on(ShortcutManager.ID_VIEWER_EXPORT_ANIMATION, () -> capture(CaptureAction.ANIMATION))
+        .on(ShortcutManager.ID_VIEWER_RECORD, () -> capture(CaptureAction.RECORD))
+        .on(ShortcutManager.ID_VIEWER_SCROLL_UP, () -> scroll(-1))
+        .on(ShortcutManager.ID_VIEWER_SCROLL_UP_FAST, () -> scroll(-10))
+        .on(ShortcutManager.ID_VIEWER_SCROLL_DOWN, () -> scroll(1))
+        .on(ShortcutManager.ID_VIEWER_SCROLL_DOWN_FAST, () -> scroll(10))
+        .on(
+            ShortcutManager.ID_VIEWER_SCROLL_FIRST,
+            () ->
+                getAction(ActionW.SCROLL_SERIES).ifPresent(a -> a.setSliderValue(a.getSliderMin())))
+        .on(
+            ShortcutManager.ID_VIEWER_SCROLL_LAST,
+            () ->
+                getAction(ActionW.SCROLL_SERIES).ifPresent(a -> a.setSliderValue(a.getSliderMax())))
+        .on(ShortcutManager.ID_VIEWER_ZOOM_OUT, () -> zoomStep(-1))
+        .on(ShortcutManager.ID_VIEWER_ZOOM_IN, () -> zoomStep(1))
+        .on(
+            ShortcutManager.ID_VIEWER_BEST_FIT,
+            () ->
+                firePropertyChange(
+                    ActionW.SYNCH.cmd(),
+                    null,
+                    new SynchEvent(getSelectedViewPane(), ActionW.ZOOM.cmd(), -200.0)));
+  }
+
+  private ShortcutActions buildViewShortcuts() {
+    Runnable toggleInfo =
+        () ->
+            fireSeriesViewerListeners(
+                new SeriesViewerEvent(getSelectedView2dContainer(), null, null, EVENT.TOGGLE_INFO));
+    return new ShortcutActions()
+        .on(ShortcutManager.ID_VIEWER_NEXT_MOUSE_ACTION, this::nextLeftMouseAction)
+        .on(ShortcutManager.ID_VIEWER_TOGGLE_INFO, toggleInfo)
+        .on(ShortcutManager.ID_VIEWER_TOGGLE_INFO_ALT, toggleInfo)
+        .on(ShortcutManager.ID_VIEWER_FULLSCREEN, this::maximizeSelectedView)
+        .on(ShortcutManager.ID_VIEWER_ROTATE_LEFT, () -> rotate(270))
+        .on(ShortcutManager.ID_VIEWER_ROTATE_RIGHT, () -> rotate(90))
+        .on(
+            ShortcutManager.ID_VIEWER_FLIP_HORIZONTAL,
+            () -> getAction(ActionW.FLIP).ifPresent(f -> f.setSelected(!f.isSelected())));
+  }
+
+  private void toggleCine() {
+    getAction(ActionW.SCROLL_SERIES)
+        .filter(SliderCineListener::isActionEnabled)
+        .ifPresent(
+            cine -> {
+              if (cine.isCining()) {
+                cine.stop();
+              } else {
+                cine.start();
+              }
+            });
+  }
+
+  /** Runs the capture of that kind the selected view offers, if any. */
+  private void capture(CaptureAction kind) {
+    ViewCanvas<E> view = getSelectedViewPane();
+    if (view == null) {
+      return;
+    }
+    kind.find(view.getExportActions())
+        .ifPresent(
+            a ->
+                a.actionPerformed(
+                    new ActionEvent(
+                        view.getJComponent(), ActionEvent.ACTION_PERFORMED, kind.name())));
+  }
+
+  private void showPrintDialog() {
+    ImageViewerPlugin<? extends ImageElement> view = getSelectedView2dContainer();
+    if (view != null) {
+      ColorLayerUI layer = ColorLayerUI.createTransparentLayerUI(view);
+      PrintDialog<?> dialog =
+          new PrintDialog<>(
+              SwingUtilities.getWindowAncestor(view),
+              Messages.getString("ImageViewerPlugin.print_layout"),
+              this);
+      ColorLayerUI.showCenterScreen(dialog, layer);
+    }
+  }
+
+  private void scroll(int step) {
+    getAction(ActionW.SCROLL_SERIES).ifPresent(a -> a.setSliderValue(a.getSliderValue() + step));
+  }
+
+  private void zoomStep(int step) {
+    getAction(ActionW.ZOOM).ifPresent(a -> a.setSliderValue(a.getSliderValue() + step));
+  }
+
+  /** Rotates the selected view clockwise by the angle in degrees. */
+  private void rotate(int angle) {
+    getAction(ActionW.ROTATION)
+        .ifPresent(a -> a.setSliderValue((a.getSliderValue() + angle) % 360));
+  }
+
+  private void maximizeSelectedView() {
+    ImageViewerPlugin<E> c = getSelectedView2dContainer();
+    if (c != null) {
+      c.maximizedSelectedImagePane(c.getSelectedViewCanvas(), null);
+    }
+  }
+
+  protected void triggerDrawingToolKeyEvent(int keyEvent, int modifiers) {
+    triggerDrawActionKeyEvent(ActionW.DRAW_MEASURE, ActionW.MEASURE.cmd(), keyEvent, modifiers);
+    triggerDrawActionKeyEvent(ActionW.DRAW_GRAPHICS, ActionW.DRAW.cmd(), keyEvent, modifiers);
+  }
+
+  private void triggerDrawActionKeyEvent(
+      Feature<? extends ComboItemListener<Graphic>> action,
+      String cmd,
+      int keyEvent,
+      int modifiers) {
+    Optional<? extends ComboItemListener<Graphic>> drawAction = getAction(action);
+    if (drawAction.isPresent() && drawAction.get().isActionEnabled()) {
+      for (Object obj : drawAction.get().getAllItem()) {
+        if (obj instanceof Graphic g) {
+          if (keyEvent != 0 && g.getKeyCode() == keyEvent && g.getModifier() == modifiers) {
+            ImageViewerPlugin<E> view = getSelectedView2dContainer();
+            if (view != null) {
+              final ViewerToolBar<?> toolBar = view.getViewerToolBar();
+              if (toolBar != null && !toolBar.isCommandActive(cmd)) {
+                mouseActions.setAction(MouseActions.T_LEFT, cmd);
+                view.setMouseActions(mouseActions);
+                toolBar.changeButtonState(MouseActions.T_LEFT, cmd);
+              }
+            }
+            drawAction.get().setSelectedItem(obj);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  protected boolean isCompatible(MediaSeries<E> series, MediaSeries<E> series2) {
+    return true;
+  }
+
+  public void setSelectedView2dContainer(ImageViewerPlugin<E> selectedView2dContainer) {
+    if (this.selectedView2dContainer != null) {
+      this.selectedView2dContainer.setMouseActions(null);
+    }
+
+    this.selectedView2dContainer = selectedView2dContainer;
+    if (selectedView2dContainer != null) {
+      selectedView2dContainer.setMouseActions(mouseActions);
+    }
+  }
+
+  public abstract void resetDisplay();
+
+  public String resolvePlaceholders(String template) {
+    return template;
+  }
+
+  public void dicomExportAction(Launcher launcher) {
+    // Do nothing
+  }
+}

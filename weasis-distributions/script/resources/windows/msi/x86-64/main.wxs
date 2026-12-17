@@ -1,0 +1,180 @@
+<!-- WiX 4 syntax: jpackage passes this file to WiX as it is, without its WiX 3 conversion
+     (an element of the Util extension is not accepted by the converter). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <?ifdef JpIsSystemWide ?>
+    <?define JpInstallScope="perMachine"?>
+  <?else?>
+    <?define JpInstallScope="perUser"?>
+  <?endif?>
+
+  <?define JpProductLanguage=1033 ?>
+  <?define JpInstallerVersion=200 ?>
+  <?define JpCompressedMsi=yes ?>
+
+  <?include $(var.JpConfigDir)/overrides.wxi ?>
+
+  <?ifdef JpAllowUpgrades ?>
+    <?define JpUpgradeVersionOnlyDetectUpgrade="no"?>
+  <?else?>
+    <?define JpUpgradeVersionOnlyDetectUpgrade="yes"?>
+  <?endif?>
+  <?ifdef JpAllowDowngrades ?>
+    <?define JpUpgradeVersionOnlyDetectDowngrade="no"?>
+  <?else?>
+    <?define JpUpgradeVersionOnlyDetectDowngrade="yes"?>
+  <?endif?>
+
+  <!-- The architecture comes from the -arch option of wix.exe -->
+  <Package
+    ProductCode="$(var.JpProductCode)"
+    Name="$(var.JpAppName)"
+    Language="$(var.JpProductLanguage)"
+    Version="$(var.JpAppVersion)"
+    Manufacturer="$(var.JpAppVendor)"
+    UpgradeCode="$(var.JpProductUpgradeCode)"
+    InstallerVersion="$(var.JpInstallerVersion)"
+    Compressed="$(var.JpCompressedMsi)"
+    Scope="$(var.JpInstallScope)">
+
+    <SummaryInformation
+      Description="$(var.JpAppDescription)"
+      Manufacturer="$(var.JpAppVendor)"
+    />
+
+    <Media Id="1" Cabinet="Data.cab" EmbedCab="yes" CompressionLevel="high" />
+
+    <Upgrade Id="$(var.JpProductUpgradeCode)">
+      <UpgradeVersion
+        OnlyDetect="$(var.JpUpgradeVersionOnlyDetectUpgrade)"
+        Property="JP_UPGRADABLE_FOUND"
+        Maximum="$(var.JpAppVersion)"
+        MigrateFeatures="yes"
+        IncludeMaximum="$(var.JpUpgradeVersionOnlyDetectUpgrade)" />
+      <UpgradeVersion
+        OnlyDetect="$(var.JpUpgradeVersionOnlyDetectDowngrade)"
+        Property="JP_DOWNGRADABLE_FOUND"
+        Minimum="$(var.JpAppVersion)"
+        MigrateFeatures="yes"
+        IncludeMinimum="$(var.JpUpgradeVersionOnlyDetectDowngrade)" />
+    </Upgrade>
+
+    <?ifndef JpAllowUpgrades ?>
+    <CustomAction Id="JpDisallowUpgrade" Error="!(loc.DisallowUpgradeErrorMessage)" />
+    <?endif?>
+    <?ifndef JpAllowDowngrades ?>
+    <CustomAction Id="JpDisallowDowngrade" Error="!(loc.DowngradeErrorMessage)" />
+    <?endif?>
+
+    <Binary Id="JpCaDll" SourceFile="msica.dll"/>
+
+    <CustomAction Id="JpFindRelatedProducts" BinaryRef="JpCaDll" DllEntry="FindRelatedProductsEx" />
+
+    <!-- Standard required root -->
+
+    <DirectoryRef Id="INSTALLDIR">
+        <Component Id="URIHandlerRegistry" Guid="D99D1C53-7173-414B-81F8-AFC94641B3C0">
+            <!-- Register weasis protocol -->
+		        <RegistryKey Key="weasis" Root="HKCR">
+		          <RegistryValue Type="string" Value="Weasis URI handler"/>
+		          <RegistryValue Name="URL Protocol" Type="string" Value=""/>
+		          <RegistryValue Name="DefaultIcon" Type="string" Value="&quot;[INSTALLDIR]Weasis.ico&quot;,1"/>
+		          <RegistryKey Key="shell\open\command">
+		            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]Weasis.exe&quot; &quot;%1&quot;"/>
+		          </RegistryKey>
+		        </RegistryKey>
+       </Component>
+  </DirectoryRef>
+
+    <!-- Site settings of the administrator, read by the launcher and kept by the upgrades and the
+         uninstallation (permanent component): %ProgramData%\Weasis\weasis-site.properties.
+           msiexec /i Weasis-x.y.z.msi WEASIS_TRUSTED_ORIGINS="https://pacs.intranet,http://hub.intranet:8080"
+         Without the property, an existing file is left as it is. Only Administrators and SYSTEM can
+         change the folder: the launcher ignores a file that another account could change. -->
+    <Property Id="WEASIS_TRUSTED_ORIGINS" Secure="yes"/>
+    <!-- Sets WIX_ACCOUNT_ADMINISTRATORS, WIX_ACCOUNT_LOCALSYSTEM and WIX_ACCOUNT_USERS (WiX 4 and later:
+         the element of the Util extension replaces the PropertyRef of WiX 3) -->
+    <util:QueryWindowsWellKnownSIDs/>
+    <SetDirectory Id="WEASISSITEDIR" Value="[CommonAppDataFolder]Weasis\" Sequence="both"/>
+    <DirectoryRef Id="TARGETDIR">
+      <Directory Id="WEASISSITEDIR" Name="WeasisSite">
+        <Component Id="WeasisSiteSettings" Guid="E2D9CBAD-2E02-4276-91D0-324AAC703375" Permanent="yes"
+                   Condition="WEASIS_TRUSTED_ORIGINS">
+          <CreateFolder>
+            <Permission User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericAll="yes"/>
+            <Permission User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes"/>
+            <Permission User="[WIX_ACCOUNT_USERS]" GenericRead="yes" GenericExecute="yes"/>
+          </CreateFolder>
+          <IniFile Id="WeasisTrustedOrigins" Action="addLine" Directory="WEASISSITEDIR"
+                   Name="weasis-site.properties" Section="site" Key="weasis.trusted.origins"
+                   Value="[WEASIS_TRUSTED_ORIGINS]"/>
+        </Component>
+      </Directory>
+    </DirectoryRef>
+
+    <Feature Id="DefaultFeature" Title="!(loc.MainFeatureTitle)" Level="1">
+      <ComponentGroupRef Id="Shortcuts"/>
+      <ComponentGroupRef Id="Files"/>
+      <ComponentGroupRef Id="FileAssociations"/>
+      <ComponentGroupRef Id="FragmentOsCondition"/>
+      <ComponentRef Id="URIHandlerRegistry" />
+      <ComponentRef Id="WeasisSiteSettings" />
+    </Feature>
+
+    <CustomAction Id="JpSetARPINSTALLLOCATION" Property="ARPINSTALLLOCATION" Value="[INSTALLDIR]" />
+    <CustomAction Id="JpSetARPCOMMENTS" Property="ARPCOMMENTS" Value="$(var.JpAppDescription)" />
+    <CustomAction Id="JpSetARPCONTACT" Property="ARPCONTACT" Value="$(var.JpAppVendor)" />
+    <CustomAction Id="JpSetARPSIZE" Property="ARPSIZE" Value="$(var.JpAppSizeKb)" />
+
+    <?ifdef JpHelpURL ?>
+      <CustomAction Id="JpSetARPHELPLINK" Property="ARPHELPLINK" Value="$(var.JpHelpURL)" />
+    <?endif?>
+
+    <?ifdef JpAboutURL ?>
+      <CustomAction Id="JpSetARPURLINFOABOUT" Property="ARPURLINFOABOUT" Value="$(var.JpAboutURL)" />
+    <?endif?>
+
+    <?ifdef JpUpdateURL ?>
+      <CustomAction Id="JpSetARPURLUPDATEINFO" Property="ARPURLUPDATEINFO" Value="$(var.JpUpdateURL)" />
+    <?endif?>
+
+    <?ifdef JpIcon ?>
+    <Property Id="ARPPRODUCTICON" Value="JpARPPRODUCTICON"/>
+    <Icon Id="JpARPPRODUCTICON" SourceFile="$(var.JpIcon)"/>
+    <?endif?>
+
+    <UIRef Id="JpUI"/>
+
+    <InstallExecuteSequence>
+      <Custom Action="JpSetARPINSTALLLOCATION" After="CostFinalize" Condition="Not Installed"/>
+      <Custom Action="JpSetARPCOMMENTS" After="CostFinalize" Condition="Not Installed"/>
+      <Custom Action="JpSetARPCONTACT" After="CostFinalize" Condition="Not Installed"/>
+      <Custom Action="JpSetARPSIZE" After="CostFinalize" Condition="Not Installed"/>
+      <?ifdef JpHelpURL ?>
+        <Custom Action="JpSetARPHELPLINK" After="CostFinalize" Condition="Not Installed"/>
+      <?endif?>
+      <?ifdef JpAboutURL ?>
+        <Custom Action="JpSetARPURLINFOABOUT" After="CostFinalize" Condition="Not Installed"/>
+      <?endif?>
+      <?ifdef JpUpdateURL ?>
+        <Custom Action="JpSetARPURLUPDATEINFO" After="CostFinalize" Condition="Not Installed"/>
+      <?endif?>
+
+      <?ifndef JpAllowUpgrades ?>
+      <Custom Action="JpDisallowUpgrade" After="JpFindRelatedProducts" Condition="JP_UPGRADABLE_FOUND"/>
+      <?endif?>
+      <?ifndef JpAllowDowngrades ?>
+      <Custom Action="JpDisallowDowngrade" After="JpFindRelatedProducts" Condition="JP_DOWNGRADABLE_FOUND"/>
+      <?endif?>
+      <LaunchConditions Before="AppSearch"/>
+      <RemoveExistingProducts Before="CostInitialize"/>
+      <Custom Action="JpFindRelatedProducts" After="FindRelatedProducts"/>
+    </InstallExecuteSequence>
+
+    <InstallUISequence>
+      <Custom Action="JpFindRelatedProducts" After="FindRelatedProducts"/>
+    </InstallUISequence>
+
+  </Package>
+</Wix>
